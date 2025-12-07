@@ -18,7 +18,6 @@ from lerobot.configs.policies import PreTrainedConfig
 from lerobot.configs.types import FeatureType, NormalizationMode, PolicyFeature
 from lerobot.optim.optimizers import AdamWConfig
 from lerobot.optim.schedulers import CosineDecayWithWarmupSchedulerConfig
-from lerobot.utils.constants import OBS_IMAGES
 
 
 @PreTrainedConfig.register_subclass("wall_x")
@@ -29,11 +28,18 @@ class WallXConfig(PreTrainedConfig):
 
     Wall-X is based on Qwen2.5-VL with action prediction capabilities using flow matching.
     It supports cross-embodiment robotic control through unified action representations.
+
+    This config supports multi-modal learning with vision, language, and action data.
     """
-    # Input / output structure
+
+    # ==================== Input / Output Structure ====================
     n_obs_steps: int = 1
     chunk_size: int = 32  # action_horizon in wall-x
     n_action_steps: int = 32
+
+    # Action dimension - wall-x uses 20
+    max_action_dim: int = 20
+    max_state_dim: int = 20  # For proprioception
 
     normalization_mapping: dict[str, NormalizationMode] = field(
         default_factory=lambda: {
@@ -43,90 +49,19 @@ class WallXConfig(PreTrainedConfig):
         }
     )
 
-    # Action dimension - wall-x uses hardcoded 20
-    max_action_dim: int = 20
-    max_state_dim: int = 20  # For proprioception
+    # ==================== Action Prediction ====================    
+    # Pretrained model paths
+    pretrained_name_or_path: str = "x-square-robot/wall-oss-flow"
 
-    # Image preprocessing
-    resize_imgs_with_padding: tuple[int, int] | None = None  # wall-x uses Qwen processor
+    # Action prediction mode: "diffusion" or "fast"
+    prediction_mode: str = "diffusion"
 
-    # Tokenizer
-    tokenizer_max_length: int = 256
+    # Tokenizer settings
+    use_fast_tokenizer: bool = False  # True: train FAST, False: train Flow
+    action_tokenizer_path: str | None = None  # Path to action tokenizer (for FAST mode)
 
-    # Model architecture
-    vlm_model_name: str = "Qwen/Qwen2.5-VL-3B-Instruct"
-    load_vlm_weights: bool = True
 
-    # Vision config
-    vision_config: dict = field(default_factory=lambda: {
-        "depth": 32,
-        "hidden_size": 3584,
-        "hidden_act": "silu",
-        "intermediate_size": 3420,
-        "num_heads": 16,
-        "patch_size": 14,
-        "spatial_merge_size": 2,
-        "temporal_patch_size": 2,
-        "window_size": 112,
-        "out_hidden_size": 3584,
-    })
-
-    # Language model config
-    hidden_size: int = 3584  # 8192 for 7B model
-    intermediate_size: int = 18944  # 29568 for 7B model
-    num_hidden_layers: int = 36  # 80 for 7B model
-    num_attention_heads: int = 28  # 64 for 7B model
-    num_key_value_heads: int = 4  # 8 for 7B model
-    vocab_size: int = 152064
-
-    # Action prediction mode: "flow" or "fast"
-    prediction_mode: str = "flow"
-
-    # Flow matching parameters
-    noise_scheduler: dict = field(default_factory=lambda: {
-        "beta_alpha": 1.5,  # Beta distribution concentration1
-        "beta_beta": 1.0,   # Beta distribution concentration0
-        "s": 0.999,         # Scaling factor for time
-    })
-
-    # Decoding parameters
-    num_inference_timesteps: int = 10  # Number of ODE solver steps
-    ode_solver_method: str = "euler"  # ODE solver method
-
-    # Degrees of freedom configuration - example for bimanual robot
-    dof_config: dict = field(default_factory=lambda: {
-        "left_ee_pos": 3,
-        "left_ee_rot": 3,
-        "left_gripper": 1,
-        "right_ee_pos": 3,
-        "right_ee_rot": 3,
-        "right_gripper": 1,
-    })
-
-    # Proprioception configuration (mirrors dof_config)
-    agent_pos_config: dict = field(default_factory=lambda: {
-        "left_ee_pos": 3,
-        "left_ee_rot": 3,
-        "left_gripper": 1,
-        "right_ee_pos": 3,
-        "right_ee_rot": 3,
-        "right_gripper": 1,
-    })
-
-    # MoE configuration
-    num_experts: int = 4
-    attention_moe: bool = False
-    mlp_moe: bool = False
-
-    # Finetuning settings
-    freeze_vision_encoder: bool = True
-    train_expert_only: bool = False  # wall-x trains more components
-    train_action_head: bool = True
-
-    # Cache
-    use_cache: bool = True
-
-    # Training presets
+    # ==================== Optimizer Presets ====================
     optimizer_lr: float = 2e-5
     optimizer_betas: tuple[float, float] = (0.9, 0.95)
     optimizer_eps: float = 1e-8
@@ -137,31 +72,65 @@ class WallXConfig(PreTrainedConfig):
     scheduler_decay_steps: int = 100000
     scheduler_decay_lr: float = 1e-6
 
-    # Dataset-specific normalization statistics
-    # Maps dataset names to {min, delta} for action normalization
-    action_statistics: dict = field(default_factory=dict)
-
     def __post_init__(self):
         super().__post_init__()
 
-        """Input validation"""
+        # Input validation
         if self.n_action_steps > self.chunk_size:
             raise ValueError(
                 f"The chunk size is the upper bound for the number of action steps per model invocation. Got "
                 f"{self.n_action_steps} for `n_action_steps` and {self.chunk_size} for `chunk_size`."
             )
 
-        if self.prediction_mode not in ["flow", "fast"]:
+        if self.prediction_mode not in ["diffusion", "fast"]:
             raise ValueError(
-                f"prediction_mode must be 'flow' or 'fast', got {self.prediction_mode}"
+                f"prediction_mode must be 'diffusion' or 'fast', got {self.prediction_mode}"
             )
 
-        # Validate dof_config total doesn't exceed max_action_dim
-        total_dof = sum(self.dof_config.values())
-        if total_dof > self.max_action_dim:
+        # Sync prediction_mode with use_fast_tokenizer
+        if self.use_fast_tokenizer:
+            self.prediction_mode = "fast"
+        else:
+            self.prediction_mode = "diffusion"
+
+    def validate_features(self) -> None:
+        """Validate and set up input/output features."""
+        image_features = [key for key, feat in self.input_features.items() if feat.type == FeatureType.VISUAL]
+        if not image_features:
             raise ValueError(
-                f"Total DOF ({total_dof}) exceeds max_action_dim ({self.max_action_dim})"
+                "Wall-X policy requires at least one visual input feature. "
+                "No features of type FeatureType.VISUAL found in input_features."
             )
+
+        if "observation.state" not in self.input_features:
+            state_feature = PolicyFeature(
+                type=FeatureType.STATE,
+                shape=(self.max_state_dim,),  # Padded to max_state_dim
+            )
+            self.input_features["observation.state"] = state_feature
+        else:
+            state_shape = self.input_features["observation.state"].shape
+            state_dim = state_shape[0] if state_shape else 0
+            if state_dim > self.max_state_dim:
+                raise ValueError(
+                    f"State dimension {state_dim} exceeds max_state_dim {self.max_state_dim}. "
+                    f"Either reduce state dimension or increase max_state_dim in config."
+                )
+
+        if "action" not in self.output_features:
+            action_feature = PolicyFeature(
+                type=FeatureType.ACTION,
+                shape=(self.max_action_dim,),  # Padded to max_action_dim
+            )
+            self.output_features["action"] = action_feature
+        else:
+            action_shape = self.output_features["action"].shape
+            action_dim = action_shape[0] if action_shape else 0
+            if action_dim > self.max_action_dim:
+                raise ValueError(
+                    f"Action dimension {action_dim} exceeds max_action_dim {self.max_action_dim}. "
+                    f"Either reduce action dimension or increase max_action_dim in config."
+                )
 
     def get_optimizer_preset(self) -> AdamWConfig:
         return AdamWConfig(
@@ -182,7 +151,7 @@ class WallXConfig(PreTrainedConfig):
 
     @property
     def observation_delta_indices(self) -> list:
-        return [0]
+        return None
 
     @property
     def action_delta_indices(self) -> list:
